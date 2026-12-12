@@ -1,4 +1,8 @@
 import os
+import math
+import re
+import tempfile
+import uuid
 import json
 import cv2
 import base64
@@ -15,8 +19,8 @@ from io import BytesIO
 from PIL import Image
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener
-from matchvec.utils import logger
 from celery import Celery
+from celery.signals import task_revoked
 from pymediainfo import MediaInfo
 
 
@@ -51,70 +55,107 @@ def rotate_frame90(image, number):
     return image
 
 
+VIDEO_DIR = os.environ.get("MATCHVEC_VIDEO_DIR", tempfile.gettempdir())
+
+
+def _video_path(token):
+    # Only the server-generated token crosses the queue. Client filenames
+    # (including messages from the old shared-file worker) are never paths.
+    if not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token):
+        raise ValueError("Invalid video token")
+    return os.path.join(VIDEO_DIR, "matchvec-video-" + token)
+
+
+def _remove_video(token):
+    try:
+        os.unlink(_video_path(token))
+    except FileNotFoundError:
+        pass
+
+
+@task_revoked.connect
+def _discard_revoked_video(request=None, **kwargs):
+    # A queued job may be revoked before the worker enters its finally block.
+    if getattr(request, 'name', None) == long_task.name and getattr(request, 'args', None):
+        try:
+            _remove_video(request.args[0])
+        except ValueError:
+            pass  # Legacy jobs do not own a private file.
+
+
+def _video_rotation(path):
+    try:
+        tracks = json.loads(MediaInfo.parse(path).to_json()).get("tracks", [])
+        rotation = next((t["rotation"] for t in tracks if t.get("rotation")), 0)
+        return int(float(rotation) / 90)
+    except (OSError, RuntimeError, TypeError, ValueError, OverflowError):
+        return 0
+
+
 @celery.task(bind=True)
 def long_task(self, video_name, rotation90, prob_detection, prob_classification, selected_fps):
-    logger.debug(video_name)
-    res = dict()
-    cap = cv2.VideoCapture("/tmp/video", )
-    media_info = MediaInfo.parse('/tmp/video')
-    myjson = json.loads(media_info.to_json())
-    rotation = myjson['tracks'][1]['rotation']
-    total_rotation = int(float(rotation)/90) + int(rotation90/90)
-    logger.debug('Rotation total {}'.format(rotation))
-    while not cap.isOpened():
-        cap = cv2.VideoCapture("/tmp/video", )
-        cv2.waitKey(1000)
-        logger.debug("Wait for the header")
+    path = _video_path(video_name)
+    try:
+        cap = cv2.VideoCapture(path)
+        try:
+            if not cap.isOpened():
+                raise ValueError("Cannot open video")
+            # OpenCV may otherwise apply the embedded rotation a second time.
+            if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
+                cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 0)
+            rotation = (_video_rotation(path) + rotation90 // 90) % 4
+            return _process_video(self, cap, rotation, prob_detection,
+                                  prob_classification, selected_fps)
+        finally:
+            cap.release()
+    finally:
+        _remove_video(video_name)
 
-    pos_frame = cap.get(cv2.cv2.CAP_PROP_POS_FRAMES)
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    fps = int(cap.get(cv2.CAP_PROP_FPS))
-    skip_images = int(fps/selected_fps)
-    logger.debug("Real fps {}, selected fps: {}, taking 1 image between {}".format(fps, selected_fps, skip_images))
+
+def _process_video(task, cap, rotation, prob_detection, prob_classification, selected_fps):
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    if not math.isfinite(fps) or fps <= 0 or selected_fps <= 0:
+        raise ValueError("Invalid video frame rate")
+    rate = min(fps, selected_fps)
+    reported = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+    total = int(reported) if math.isfinite(reported) else 0
+    results = {}
+    frames = sampled = 0
     while True:
-        flag, frame = cap.read()
-        if flag:
-            # The frame is ready and already captured
-            pos_frame = int(cap.get(cv2.cv2.CAP_PROP_POS_FRAMES))
-            # Every 10 frames
-            if pos_frame % skip_images == 0:
-                h, w,  _ = frame.shape
-                # frame = frame[0:h,int(2*w/3):w]
-                frame = frame[0:h, 0:w]
-                frame = rotate_frame90(frame, total_rotation)
-                self.update_state(state='PROGRESS',
-                                  meta={
-                                      'current': pos_frame,
-                                      'total': total_frames,
-                                      'partial_result': [{
-                                          'frame': res[key]['frame'], 'seconds': res[key]['seconds'],
-                                          'model': key, 'img': res[key]['img']} for key in res]
-                                      })
-
-                output = predict_class(frame)
-                if len(output) > 0:
-                    for box in output:
-                        logger.debug('Frame {}'.format(pos_frame))
-                        logger.debug(box)
-                        if float(box['confidence']) > (prob_detection/100) and float(box['prob'][0]) > (prob_classification/100):
-                            logger.debug(box['pred'][0])
-                            # Print detected boxes
-                            cv2.rectangle(frame, (box['x1'], box['y1']), (box['x2'], box['y2']), (255, 0, 0), 6)
-                            cv2.putText(frame, box['label'], (box['x1'], box['y1'] - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
-                            # Convert captured image to JPG
-                            retval, buffer = cv2.imencode('.jpg', frame)
-                            # Convert to base64 encoding and show start of data
-                            jpg_as_text = base64.b64encode(buffer)
-                            base64_string = jpg_as_text.decode('utf-8')
-                            modele = box['pred'][0]
-                            res[modele] = {'frame': pos_frame, 'seconds': pos_frame/fps, 'model': box['pred'][0], 'img': base64_string}
-        else:
+        valid, frame = cap.read()
+        if not valid:
             break
-    return {'current': total_frames, 'total': total_frames, 'status': 'Task completed!',
-            'partial_result': [{
-                'frame': res[key]['frame'], 'seconds': res[key]['seconds'],
-                'model': key, 'img': res[key]['img']} for key in res],
-            'result': list(res.keys())}
+        frames += 1
+        # Compare against time since the first frame. Integer skip intervals
+        # drift for fractional rates and become zero for short frame intervals.
+        if (frames - 1) * rate < sampled * fps:
+            continue
+        sampled += 1
+        frame = rotate_frame90(frame, rotation)
+        task.update_state(state='PROGRESS', meta={
+            'current': frames, 'total': max(total, frames),
+            'partial_result': list(results.values())
+        })
+        for box in predict_class(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)):
+            if not (float(box['confidence']) > prob_detection / 100 and
+                    float(box['prob'][0]) > prob_classification / 100):
+                continue
+            cv2.rectangle(frame, (box['x1'], box['y1']), (box['x2'], box['y2']), (255, 0, 0), 6)
+            cv2.putText(frame, box['label'], (box['x1'], box['y1'] - 5),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
+            ok, buffer = cv2.imencode('.jpg', frame)
+            if not ok:
+                raise ValueError("Could not encode video preview")
+            model = box['pred'][0]
+            results[model] = {
+                'frame': frames, 'seconds': (frames - 1) / fps, 'model': model,
+                'img': base64.b64encode(buffer).decode('ascii')
+            }
+
+    if not frames:
+        raise ValueError("No readable video frames")
+    return {'current': frames, 'total': frames, 'status': 'Task completed!',
+            'partial_result': list(results.values()), 'result': list(results)}
 
 
 @app.route('/matchvec/killtask/<task_id>')
@@ -126,31 +167,33 @@ def killtask(task_id):
 @app.route('/matchvec/status/<task_id>')
 def taskstatus(task_id):
     task = long_task.AsyncResult(task_id)
-    if task.state == 'PENDING':
+    state = task.state
+    if state == 'PENDING':
         response = {
-            'state': task.state,
+            'state': state,
             'current': 0,
             'total': 1,
             'status': 'Pending...'
         }
-    elif task.state != 'FAILURE':
+    elif state in ('FAILURE', 'REVOKED'):
+        # Never return worker exceptions, local paths or input metadata.
         response = {
-            'state': task.state,
-            'current': task.info.get('current', 0),
-            'total': task.info.get('total', 1),
-            'status': task.info.get('status', ''),
-            'partial_result': task.info.get('partial_result', list())
+            'state': state, 'current': 1, 'total': 1,
+            'status': 'Task cancelled' if state == 'REVOKED' else 'Video processing failed'
         }
-        if 'result' in task.info:
-            response['result'] = task.info['result']
     else:
-        # something went wrong in the background job
+        info = task.info
+        if not isinstance(info, dict):
+            info = {}
         response = {
-            'state': task.state,
-            'current': 1,
-            'total': 1,
-            'status': str(task.info),  # this is the exception raised
+            'state': state,
+            'current': info.get('current', 0),
+            'total': info.get('total', 1),
+            'status': info.get('status', ''),
+            'partial_result': info.get('partial_result', [])
         }
+        if 'result' in info:
+            response['result'] = info['result']
     return json.dumps(response)
 
 
@@ -244,19 +287,44 @@ class VideoDetection(Resource):
     @api.expect(parser_video)
     def post(self):
         """Video detection"""
-        video = request.files.getlist('video', None)
-        rotation = int(request.form.get('rotation', 0))
-        prob_detection = int(request.form.get('probDetection', 0))
-        prob_classification = int(request.form.get('probClassification', 0))
-        fps = int(request.form.get('fps', 0))
-        logger.debug(video)
-        logger.debug(rotation)
-        if video:
-            video[0].save("/tmp/video")
-            task = long_task.delay(video[0].filename, rotation, prob_detection, prob_classification, fps)
-            return {'task_id': task.id}, 202
-        else:
+        videos = request.files.getlist('video')
+        if not videos:
             return {'status': 'no video'}, 404
+        if len(videos) != 1:
+            abort(400, description="Provide one video")
+        try:
+            rotation = int(request.form.get('rotation', 0))
+            detection = int(request.form.get('probDetection', 0))
+            classification = int(request.form.get('probClassification', 0))
+            fps = int(request.form.get('fps', 1))
+        except ValueError:
+            abort(400, description="Expected integer video settings")
+        if rotation % 90 or fps <= 0 or not (0 <= detection <= 100 and 0 <= classification <= 100):
+            abort(400, description="Invalid video settings")
+
+        token = uuid.uuid4().hex
+        path = _video_path(token)
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except OSError:
+            return {'status': 'Video storage unavailable'}, 503
+        try:
+            with os.fdopen(fd, 'wb') as output:
+                videos[0].save(output)
+                if not output.tell():
+                    abort(400, description="Empty video")
+            try:
+                task = long_task.delay(token, rotation, detection, classification, fps)
+            except Exception:
+                _remove_video(token)
+                return {'status': 'Video queue unavailable'}, 503
+        except OSError:
+            _remove_video(token)
+            return {'status': 'Video storage unavailable'}, 503
+        except BaseException:
+            _remove_video(token)
+            raise
+        return {'task_id': task.id}, 202
 
 
 class _NoRedirect(HTTPRedirectHandler):

@@ -38,6 +38,26 @@ To enable the optional `url` field, set `MATCHVEC_IMAGE_HOSTS` to a
 comma-separated list of trusted image hosts under your control. Only
 HTTPS on port 443 is accepted. Redirects are disabled.
 
+## Video jobs
+
+Send one multipart `video` field to `/matchvec/video_detection`. The optional
+`fps` field is a positive integer and defaults to one sample per second.
+Sampling starts at the first frame and never exceeds the source frame rate.
+`rotation` must be a multiple of 90 degrees. `probDetection` and
+`probClassification` are integer percentages from 0 to 100. Invalid settings
+return HTTP 400. An unavailable queue or storage directory returns HTTP 503.
+
+The API and Celery worker must use the same temporary directory and have
+access to the same private files. To override the system temporary directory,
+set `MATCHVEC_VIDEO_DIR` to an existing directory on both processes. Drain
+old jobs before updating both processes together. Workers now receive an
+opaque upload token and reject legacy filenames.
+
+Each upload has a separate owner-only file. Completion, processing errors,
+queue failures and cancellation notifications remove that file. A hard
+process crash can leave a file behind. Check that no associated jobs are
+pending or running before cleaning up orphaned uploads.
+
 ## Tests
 
 Run the offline suite with Python 3.12. These tests use small synthetic
