@@ -3,21 +3,12 @@ import os
 import json
 import numpy as np
 from typing import List, Tuple
-from matchvec.utils import timeit
-import onnxruntime
 from PIL import Image
 from matchvec.utils import timeit
 from matchvec.BaseModel import BaseModel
 
 
 CLASSIFICATION_MODEL = os.getenv('CLASSIFICATION_MODEL')
-
-# Get label
-filename = os.path.join(os.environ['BASE_MODEL_PATH'], CLASSIFICATION_MODEL,  'idx_to_class.json')
-with open(filename) as json_data:
-    all_categories = json.load(json_data)
-    CLASS_NUMBER = len(all_categories)
-
 
 def softmax(x):
     """Compute softmax values for each sets of scores in x."""
@@ -33,13 +24,16 @@ class Classifier(BaseModel):
 
     @timeit
     def __init__(self):
+        import onnxruntime
         self.files = ['classifcation_model.onnx', 'idx_to_class.json']
         dst_path = os.path.join(
             os.environ['BASE_MODEL_PATH'], CLASSIFICATION_MODEL)
-        src_path = os.path.join('model', CLASSIFICATION_MODEL)
+        src_path = CLASSIFICATION_MODEL
 
         self.download_model_folder(dst_path, src_path)
 
+        with open(os.path.join(dst_path, 'idx_to_class.json')) as labels:
+            self.categories = json.load(labels)
         self.session = onnxruntime.InferenceSession(os.path.join(dst_path, "classifcation_model.onnx"))
         self.output_name = self.session.get_outputs()[0].name
         self.input_name = self.session.get_inputs()[0].name
@@ -83,7 +77,7 @@ class Classifier(BaseModel):
         pred = np.argmax(norm_output, axis=1)
         prob = np.max(norm_output, axis=1)
 
-        final_pred = list([[all_categories[str(i)]] for i in pred])
+        final_pred = list([[self.categories[str(i)]] for i in pred])
         final_prob = list([[float(i)] for i in prob])
 
         return final_pred, final_prob

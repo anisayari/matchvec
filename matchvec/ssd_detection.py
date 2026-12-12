@@ -9,11 +9,9 @@ from matchvec.BaseModel import BaseModel
 
 # DETECTION_MODEL = 'faster_rcnn_resnet101_coco_2018_01_28/'
 DETECTION_MODEL = 'ssd_mobilenet_v2_coco_2018_03_29/'
-DETECTION_THRESHOLD = float(os.getenv('DETECTION_THRESHOLD'))
+DETECTION_THRESHOLD = float(os.getenv('DETECTION_THRESHOLD', '0.4'))
 SWAPRB = False
 
-with open(os.path.join(os.environ['BASE_MODEL_PATH'], DETECTION_MODEL, 'labels.json')) as json_data:
-    CLASS_NAMES = json.load(json_data)
 
 
 class Detector(BaseModel):
@@ -33,6 +31,8 @@ class Detector(BaseModel):
 
         self.download_model_folder(dst_path, src_path)
 
+        with open(os.path.join(os.environ['BASE_MODEL_PATH'], DETECTION_MODEL, 'labels.json')) as labels:
+            self.class_names = json.load(labels)
         self.model = cv2.dnn.readNetFromTensorflow(
                 os.path.join(dst_path, 'frozen_inference_graph.pb'),
                 os.path.join(dst_path, 'config.pbtxt')
@@ -77,7 +77,7 @@ class Detector(BaseModel):
                 x2=lambda x: (x['x2'] * width).astype(int),
                 y2=lambda x: (x['y2'] * height).astype(int),
                 class_name=lambda x: (
-                    x['class_id'].astype(int).astype(str).replace(CLASS_NAMES)),
+                    x['class_id'].astype(int).astype(str).replace(self.class_names)),
                 label=lambda x: (
                     x.class_name + ': ' + (
                         x['confidence'].astype(str).str.slice(stop=4)

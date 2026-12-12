@@ -5,22 +5,20 @@ import json
 import numpy as np
 import pandas as pd
 from typing import List
-from utils import timeit
+from matchvec.utils import timeit
 
 DETECTION_MODEL = 'yolo'
-DETECTION_THRESHOLD = float(os.getenv('DETECTION_THRESHOLD'))
+DETECTION_THRESHOLD = float(os.getenv('DETECTION_THRESHOLD', '0.4'))
 NMS_THRESHOLD = 0.4  # Non Maximum Supression threshold
 SWAPRB = False
 SCALE = 0.00392  # 1/255
 
-with open(os.path.join(os.environ['BASE_MODEL_PATH'], DETECTION_MODEL, 'labels.json')) as json_data:
-    CLASS_NAMES = json.load(json_data)
 
 
 def get_output_layers(net):
     layer_names = net.getLayerNames()
     output_layers = (
-            [layer_names[i[0] - 1] for i in net.getUnconnectedOutLayers()])
+            [layer_names[i - 1] for i in np.asarray(net.getUnconnectedOutLayers()).ravel()])
     return output_layers
 
 
@@ -60,6 +58,8 @@ class Detector():
     """
     @timeit
     def __init__(self):
+        with open(os.path.join(os.environ['BASE_MODEL_PATH'], DETECTION_MODEL, 'labels.json')) as labels:
+            self.class_names = json.load(labels)
         self.model = cv2.dnn.readNetFromDarknet(
                 os.path.join(os.environ['BASE_MODEL_PATH'], DETECTION_MODEL, 'yolov3.cfg'),
                 os.path.join(os.environ['BASE_MODEL_PATH'], DETECTION_MODEL, 'yolov3.weights')
@@ -105,7 +105,7 @@ class Detector():
                 x2=lambda x: (x.x1 + x.w).astype(int),
                 y2=lambda x: (x.y1 + x.h).astype(int),
                 class_name=lambda x: (
-                    x['class_id'].astype(int).astype(str).replace(CLASS_NAMES)),
+                    x['class_id'].astype(int).astype(str).replace(self.class_names)),
                 label=lambda x: (
                     x.class_name + ': ' + (
                         x['confidence'].astype(str).str.slice(stop=4)

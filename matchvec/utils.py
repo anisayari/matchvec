@@ -1,26 +1,19 @@
 """Utilities for logging."""
+from functools import wraps
 import logging
 import time
 
-level = logging.DEBUG
-logging.basicConfig(
-        level=level,
-        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-        datefmt='%Y-%m-%d %H:%M:%S'
-        )
 logger = logging.getLogger(__name__)
 
 
 def timeit(method):
-    """Decorator to log spended time
-    """
-
+    """Report elapsed time without changing application-wide logging."""
+    @wraps(method)
     def timed(*args, **kw):
-        ts = time.time()
-        result = method(*args, **kw)
-        te = time.time()
-        logger = logging.getLogger(method.__name__)
-        logger.debug('{} {:.3f} sec'.format(method.__name__, te-ts))
-        return result
+        start = time.perf_counter()
+        try:
+            return method(*args, **kw)
+        finally:
+            logger.debug("%s %.3f sec", method.__name__, time.perf_counter() - start)
 
     return timed

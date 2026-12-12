@@ -10,29 +10,6 @@ from collections import OrderedDict
 from typing import List, Tuple, Dict
 from matchvec.utils import timeit, logger
 
-device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-print(device)
-
-CLASSIFICATION_MODEL = os.getenv('CLASSIFICATION_MODEL')
-
-# Get label
-filename = os.path.join(os.environ['BASE_MODEL_PATH'], CLASSIFICATION_MODEL,  'idx_to_class.json')
-with open(filename) as json_data:
-    all_categories = json.load(json_data)
-    CLASS_NUMBER = len(all_categories)
-
-checkpoint = torch.load(
-        os.path.join(os.environ['BASE_MODEL_PATH'], CLASSIFICATION_MODEL, 'model_best.pth.tar'),
-        map_location='cpu'
-        )
-state_dict = checkpoint['state_dict']
-
-new_state_dict: Dict = OrderedDict()
-for k, v in state_dict.items():
-    name = k[7:]  # remove 'module.' of dataparallel
-    new_state_dict[name] = v
-
-
 class DatasetList(torch.utils.data.Dataset):
     """ Datalist generator
 
@@ -53,9 +30,7 @@ class DatasetList(torch.utils.data.Dataset):
     def __getitem__(self, index):
         image, coords = self.samples[index]  # coords [x1,y1,x2,y2]
         args = (image, coords)
-        if self.transform is not None:
-            sample = self.transform(args)
-        return sample
+        return self.transform(args) if self.transform is not None else args
 
     def __len__(self):
         return len(self.samples)
@@ -85,15 +60,18 @@ class Classifier(object):
 
     @timeit
     def __init__(self):
-        """TODO: to be defined1. """
-        self.classification_model = models.__dict__['resnet18'](pretrained=True)
-        self.classification_model.fc = nn.Linear(512, CLASS_NUMBER)
-        self.classification_model.load_state_dict(new_state_dict)
-        print(type(device))
-        if device.type == 'cuda' :
-            torch.cuda.set_device(device)
-            self.classification_model.cuda(device)
-
+        folder = os.path.join(os.environ['BASE_MODEL_PATH'], os.environ['CLASSIFICATION_MODEL'])
+        with open(os.path.join(folder, 'idx_to_class.json')) as labels:
+            self.categories = json.load(labels)
+        checkpoint = torch.load(os.path.join(folder, 'model_best.pth.tar'), map_location='cpu')
+        # DataParallel adds a prefix. Plain checkpoints do not.
+        weights = OrderedDict((key[7:] if key.startswith("module.") else key, value)
+                              for key, value in checkpoint['state_dict'].items())
+        self.device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        self.classification_model = models.resnet18(pretrained=False)
+        self.classification_model.fc = nn.Linear(512, len(self.categories))
+        self.classification_model.load_state_dict(weights)
+        self.classification_model.to(self.device)
         self.classification_model.eval()
 
 
@@ -129,8 +107,8 @@ class Classifier(object):
         final_pred: List = list()
         final_prob: List = list()
         for inp in val_loader:
-            if device.type == 'cuda':
-                inp = inp.cuda(device, non_blocking=True)
+            if self.device.type == 'cuda':
+                inp = inp.cuda(self.device, non_blocking=True)
 
             output = self.classification_model(inp)
 
@@ -140,7 +118,7 @@ class Classifier(object):
             probs, preds = norm_output.topk(5, 1, True, True)
             pred = preds.data.cpu().tolist()
             pred_class = [
-                    [all_categories[str(x)] for x in pred[i]]
+                    [self.categories[str(x)] for x in pred[i]]
                     for i in range(len(pred))
                     ]
             prob = probs.data.cpu().tolist()

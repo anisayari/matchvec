@@ -10,10 +10,11 @@
 # add these directories to sys.path here. If the directory is relative to the
 # documentation root, use os.path.abspath to make it absolute, like shown here.
 #
-import os
 import sys
-#sys.path.insert(0, os.path.abspath('../..'))
-sys.path.insert(0, os.path.abspath('../../matchvec'))
+from pathlib import Path
+
+root = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(root), str(root / 'matchvec')]
 
 
 # -- Project information -----------------------------------------------------
@@ -33,10 +34,8 @@ extensions = ['sphinx.ext.autodoc', 'sphinx.ext.napoleon', 'sphinx_autodoc_typeh
 # A list of ignored prefixes for module index sorting.
 # modindex_common_prefix = []
 
-if os.getenv('BACKEND') == 'onnx':
-    autodoc_mock_imports = ['torch', 'torchvision']
-if os.getenv('BACKEND') == 'torch':
-    autodoc_mock_imports = ['onnx', 'onnxruntime']
+# API documentation must never load weights or request cloud credentials.
+autodoc_mock_imports = ['torch', 'torchvision', 'onnx', 'onnxruntime', 'cv2', 'boto3']
 
 # Napoleon settings
 
@@ -59,8 +58,3 @@ exclude_patterns = []
 # a list of builtin themes.
 #
 html_theme = 'sphinx_rtd_theme'
-
-# Add any paths that contain custom static files (such as style sheets) here,
-# relative to this directory. They are copied after the builtin static files,
-# so a file named "default.css" will overwrite the builtin "default.css".
-html_static_path = ['_static']

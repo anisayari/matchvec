@@ -1,4 +1,3 @@
-import boto3
 import os.path as osp
 import os
 bucket_name = 'iaflash'
@@ -15,6 +14,7 @@ class BaseModel():
                 print("Downloading %s"%osp.join(src_path, file))
                 print("In the bucket %s"%src_path)
                 print("To %s locally"%dst_path)
+                import boto3
                 s3 = boto3.resource('s3')
                 myobject = s3.Object(bucket_name, osp.join('model',src_path, file))
                 myobject.download_file(osp.join(dst_path, file))

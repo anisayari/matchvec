@@ -1,0 +1,3 @@
+-r requirements-test.txt
+onnxruntime>=1.17,<2
+pytest>=8,<10

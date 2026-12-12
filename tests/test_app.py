@@ -15,7 +15,7 @@ def test_predict(app, file_clio4):
 
         print(resp.get_data(as_text=False)[0])
 
-    resp_data = eval(resp.get_data(as_text=True))
+    resp_data = resp.get_json()
 
     assert resp.status_code == 200, 'Status Code : %s'%resp.status_code
 

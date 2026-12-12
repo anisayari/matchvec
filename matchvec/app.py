@@ -4,17 +4,29 @@ import cv2
 import base64
 import numpy as np
 from flask import Flask, send_from_directory, request, Blueprint, url_for
-from flask_restplus import Resource, Api, reqparse, fields
+try:
+    from flask_restx import Resource, Api, reqparse, fields
+except ImportError:  # Existing Docker images still use the original extension.
+    from flask_restplus import Resource, Api, reqparse, fields
 from matchvec.process import predict_class, predict_objects
 from werkzeug.datastructures import FileStorage
 from werkzeug.exceptions import abort
-from urllib.request import urlopen
+from io import BytesIO
+from PIL import Image
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, build_opener
 from matchvec.utils import logger
 from celery import Celery
 from pymediainfo import MediaInfo
 
 
 app = Flask(__name__)
+app.config['IMAGE_HOSTS'] = frozenset(
+    host.strip().lower() for host in os.environ.get('MATCHVEC_IMAGE_HOSTS', '').split(',')
+    if host.strip()
+)
+MAX_IMAGE_BYTES = 16 * 1024 * 1024
+MAX_IMAGE_PIXELS = 24_000_000
 app.config.SWAGGER_UI_DOC_EXPANSION = 'list'
 app.config.SWAGGER_UI_OPERATION_ID = True
 app.config.SWAGGER_UI_REQUEST_DURATION = True
@@ -182,7 +194,7 @@ app.register_blueprint(blueprint)
 
 
 parser = reqparse.RequestParser()
-parser.add_argument('url', type=str, location='form', help='Image URL in jpg format. URL must end with jpg.')
+parser.add_argument('url', type=str, location='form', help='HTTPS image URL on an explicitly allowed host.')
 parser.add_argument('image', type=FileStorage, location='files', help='Image saved locally. Multiple images are allowed.')
 
 parser_video = reqparse.RequestParser()
@@ -247,6 +259,54 @@ class VideoDetection(Resource):
             return {'status': 'no video'}, 404
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _remote_image(url):
+    # Compare the complete authority. Credentials, custom ports and redirects
+    # must not turn a trusted image host into access to another service.
+    try:
+        parts = urlsplit(url)
+        if (parts.scheme != 'https' or not parts.hostname
+                or parts.hostname not in app.config['IMAGE_HOSTS']
+                or parts.netloc.lower() not in (parts.hostname, parts.hostname + ':443')):
+            abort(400, description="Image URL is not allowed")
+        with build_opener(_NoRedirect()).open(url, timeout=5) as response:
+            return response.read(MAX_IMAGE_BYTES + 1)
+    except (ValueError, OSError):
+        abort(400, description="Cannot read image URL")
+
+
+def _decode(data):
+    if len(data) > MAX_IMAGE_BYTES:
+        abort(413, description="Image exceeds the size limit")
+    try:
+        with Image.open(BytesIO(data)) as header:
+            if header.width * header.height > MAX_IMAGE_PIXELS:
+                abort(413, description="Image exceeds the pixel limit")
+        image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        if image is not None:
+            return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+    except (OSError, ValueError, Image.DecompressionBombError, cv2.error):
+        pass
+    abort(400, description="Invalid image")
+
+
+def _images(infer):
+    images = request.files.getlist('image')
+    url = request.form.get('url')
+    if not url and not images:
+        abort(400, description="Provide an image or URL")
+    result = []
+    if url:
+        result.append(infer(_decode(_remote_image(url))))
+    for image in images:
+        result.append(infer(_decode(image.read(MAX_IMAGE_BYTES + 1))))
+    return result
+
+
 @api.route('/object_detection')
 class ObjectDetection(Resource):
     """Docstring for MyClass. """
@@ -259,26 +319,7 @@ class ObjectDetection(Resource):
         Image can be loaded either by using an internet URL in the url field or
         by using a local stored image in the image field
         """
-        images = request.files.getlist('image', None)
-        url = request.form.get('url', None)
-        res = list()
-        if url:
-            try:
-                resp = urlopen(url)
-                img = np.asarray(bytearray(resp.read()), dtype="uint8")
-                img = cv2.imdecode(img, cv2.IMREAD_COLOR)
-                img = cv2.cvtColor(img , cv2.COLOR_BGR2RGB)
-                res.append(predict_objects(img))
-            except Exception as e:
-                print(url)
-                print(e)
-        if images:
-            for i in range(len(images)):
-                nparr = np.frombuffer(images[i].read(), np.uint8)
-                img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-                img = cv2.cvtColor(img , cv2.COLOR_BGR2RGB)
-                res.append(predict_objects(img))
-        return res
+        return _images(predict_objects)
 
 
 @api.route('/predict')
@@ -293,28 +334,7 @@ class ClassPrediction(Resource):
         Image can be loaded either by using an internet URL in the url field or
         by using a local stored image in the image field
         """
-        images = request.files.getlist('image')
-        url = request.form.get('url', None)
-        res = list()
-        if url:
-            try:
-                resp = urlopen(url)
-                img = np.asarray(bytearray(resp.read()), dtype="uint8")
-                img = cv2.imdecode(img, cv2.IMREAD_COLOR)
-                img = cv2.cvtColor(img , cv2.COLOR_BGR2RGB)
-                res.append(predict_class(img))
-            except Exception as e:
-                print(url)
-                print(e)
-        if images:
-            for i in range(len(images)):
-                nparr = np.frombuffer(images[i].read(), np.uint8)
-                img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-                img = cv2.cvtColor(img , cv2.COLOR_BGR2RGB)
-                res.append(predict_class(img))
-        else:
-             abort(403)
-        return res
+        return _images(predict_class)
 
 
 if __name__ == '__main__':

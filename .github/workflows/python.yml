@@ -1,61 +1,71 @@
 name: Python tests
 
-on: [push]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_models:
+        type: boolean
+        description: Run the SSD/ONNX tests with private weights on the default branch
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
-  build:
-    name: Python test
-
-    runs-on: ubuntu-latest
-
+  unit:
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v1
-      - name: Set up Python 3.6
-        uses: actions/setup-python@v1
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          python-version: 3.6
-      - name: Install dependencies
+          persist-credentials: false
+      - name: Install test dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -r docker/cpu/onnx/requirements.txt
-          pip install -e .
-      - name: Download classification model
-        uses: ia-flash/s3-download-action@master
-        with:
-          args:
-        env:
-          DEST_DIR: './model/resnet18-151'
-          AWS_REGION: 'eu-west-1'
-          AWS_S3_BUCKET: ${{ secrets.AWS_S3_BUCKET }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-      - name: Download ssd model
-        uses: ia-flash/s3-download-action@master
-        with:
-          args:
-        env:
-          DEST_DIR: './model/ssd_mobilenet_v2_coco_2018_03_29'
-          AWS_REGION: 'eu-west-1'
-          AWS_S3_BUCKET: 'iaflash/model/ssd_mobilenet_v2_coco_2018_03_29'
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-      - name: Lint with flake8
+          python3 -m venv .venv
+          .venv/bin/python -m pip install -r requirements-test.txt
+      - name: Check sources and run offline tests
         run: |
-          pip install flake8
-          # stop the build if there are Python syntax errors or undefined names
-          flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
-          # exit-zero treats all errors as warnings. The GitHub editor is 127 chars wide
-          flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
-      - name: Test with pytest
-        run: |
-          pip install pytest
-          pytest tests/
-        env:
-          BASE_MODEL_PATH: './model'
-          TORCH_HOME: './model'
-          DEBUG: 1
-          CLASSIFICATION_MODEL: 'resnet18-151'
-          DETECTION_MODEL: ssd
-          DETECTION_THRESHOLD: 0.4
-          BACKEND: 'onnx'
+          .venv/bin/ruff check --select E9,F63,F7,F82 matchvec tests unit
+          .venv/bin/python -m unittest discover -s unit -v
 
+  integration:
+    needs: unit
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.run_models &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Fetch only required model files
+        env:
+          AWS_REGION: eu-west-1
+          CLASSIFICATION_PREFIX: ${{ secrets.AWS_S3_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$CLASSIFICATION_PREFIX" && test -n "$AWS_ACCESS_KEY_ID" && test -n "$AWS_SECRET_ACCESS_KEY" || exit 1
+          prefix="${CLASSIFICATION_PREFIX#s3://}"
+          ssd=ssd_mobilenet_v2_coco_2018_03_29
+          mkdir -p model/resnet18-151 "model/$ssd"
+          for file in classifcation_model.onnx idx_to_class.json; do
+            aws s3 cp --only-show-errors "s3://${prefix%/}/$file" "model/resnet18-151/$file"
+          done
+          for file in labels.json config.pbtxt frozen_inference_graph.pb; do
+            aws s3 cp --only-show-errors "s3://iaflash/model/$ssd/$file" "model/$ssd/$file"
+          done
+      - name: Run model tests
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install -r requirements-integration.txt
+          .venv/bin/python -m pytest -q tests
+        env:
+          BASE_MODEL_PATH: ./model
+          TORCH_HOME: ./model
+          CLASSIFICATION_MODEL: resnet18-151
+          DETECTION_MODEL: ssd
+          DETECTION_THRESHOLD: '0.4'
+          BACKEND: onnx
